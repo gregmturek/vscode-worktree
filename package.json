@@ -1,0 +1,67 @@
+{
+    "name": "vscode-worktree",
+    "displayName": "Worktree",
+    "description": "Worktree: Create, Park, Delete, and List in the command palette, backed by the wt command, and ${worktreeAgents}, Claude Code and OpenCode session counts for the window title.",
+    "version": "1.0.0",
+    "publisher": "gregmturek",
+    "private": true,
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/gregmturek/vscode-worktree"
+    },
+    "engines": {
+        "vscode": "^1.90.0"
+    },
+    "categories": [
+        "Other"
+    ],
+    "activationEvents": [
+        "onStartupFinished"
+    ],
+    "main": "./extension.js",
+    "contributes": {
+        "commands": [
+            {
+                "command": "vscodeWorktree.create",
+                "title": "Create",
+                "category": "Worktree"
+            },
+            {
+                "command": "vscodeWorktree.park",
+                "title": "Park",
+                "category": "Worktree"
+            },
+            {
+                "command": "vscodeWorktree.delete",
+                "title": "Delete",
+                "category": "Worktree"
+            },
+            {
+                "command": "vscodeWorktree.list",
+                "title": "List",
+                "category": "Worktree"
+            },
+            {
+                "command": "vscodeWorktree.checkSettings",
+                "title": "Check Settings",
+                "category": "Worktree"
+            }
+        ],
+        "configuration": {
+            "title": "Worktree",
+            "properties": {
+                "vscodeWorktree.wtPath": {
+                    "type": "string",
+                    "default": "",
+                    "scope": "machine",
+                    "description": "Path to a wt script to run instead of the copy inside this extension. A leading ~ means the home folder."
+                }
+            }
+        },
+        "configurationDefaults": {
+            "git.detectWorktrees": true,
+            "window.title": "${worktreeAgents}${separator}${rootPath}${separator}${activeRepositoryBranchName}"
+        }
+    }
+}

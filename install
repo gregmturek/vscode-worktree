@@ -1,0 +1,619 @@
+#!/bin/zsh
+# Sets up Worktree on macOS: the VS Code extension, the agent-status hooks for Claude Code, the OpenCode plugin, the
+# git settings wt reads, and wt on the command line. ./install --help explains the options.
+
+emulate -L zsh
+setopt err_exit no_unset pipe_fail extended_glob
+
+here=${0:A:h}
+ext_id=gregmturek.vscode-worktree
+[[ $(<$here/package.json) =~ '"version": "([^"]+)"' ]] || { print -u2 -- "install: can't read the version from package.json"; exit 1; }
+version=$match[1]
+vsce=@vscode/vsce@4.0.0
+stamp=$(date +%Y%m%d-%H%M%S)
+zshrc=${ZDOTDIR:-$HOME}/.zshrc
+path_comment='# wt, from the vscode-worktree clone'
+path_line="export PATH=\"$here/bin:\$PATH\""
+status_dir=${AGENT_STATUS_DIR:-$HOME/.local/state/agent-status}
+oc_config=${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json
+oc_plugin=$here/opencode-agent-status
+hook_events='[{"e":"UserPromptSubmit"},{"e":"PermissionRequest"},{"e":"Notification","m":"permission_prompt|elicitation_dialog"},
+{"e":"PreToolUse","m":"AskUserQuestion"},{"e":"PostToolUse"},{"e":"PostToolUseFailure"},{"e":"Stop"},{"e":"StopFailure"},
+{"e":"SessionEnd"}]'
+
+usage() {
+    cat <<'EOF'
+usage: ./install [--yes] [--claude-dir <dir>]... [-- <code options>...]
+       ./install --uninstall [--yes] [--claude-dir <dir>]... [-- <code options>...]
+
+Sets up Worktree: the VS Code extension, the agent-status hooks for Claude Code, the OpenCode plugin, the folders
+Worktree: List searches and the branch prefix Worktree: Create suggests, and wt on the command line. It asks its
+questions, lists every change with the backup it takes, and asks once more before changing anything. Enter takes
+the recommended answer in brackets. Run again, it changes only what isn't set up yet.
+
+  --yes               take every recommended answer and make the changes without asking
+  --uninstall         undo what install set up
+  --claude-dir <dir>  a Claude Code folder to add the hooks to (or remove them from) instead of asking; repeat it
+                      for several
+  -- <code options>   passed to every code command, such as --user-data-dir <dir> --extensions-dir <dir> for a VS
+                      Code started with its own data folder, or --profile <name>
+
+The VS Code command is $CODE when set, else code on PATH, else the one inside Visual Studio Code.app.
+Without a terminal to ask on and without --yes, it prints its questions and exits with status 2.
+EOF
+}
+
+die() { print -u2 -- "install: $1"; exit 1; }
+tildify() { print -r -- "${1/#$HOME/~}"; }
+
+yes=0 uninstall=0
+typeset -a claude_dirs code_opts
+while (( $# )); do
+    case $1 in
+        (--yes|-y) yes=1 ;;
+        (--uninstall) uninstall=1 ;;
+        (--claude-dir)
+            [[ -n ${2:-} ]] || die "--claude-dir needs a folder"
+            [[ -d $2 ]] || die "$2 isn't a folder"
+            claude_dirs+=(${2:a})
+            shift
+            ;;
+        (--) shift; code_opts=("$@"); break ;;
+        (-h|--help) usage; exit 0 ;;
+        (*) usage >&2; exit 1 ;;
+    esac
+    shift
+done
+
+interactive=0
+[[ -t 0 ]] && interactive=1
+typeset -a unasked plan actions settled
+needs_reload=0 needs_restart=0
+
+# ask <question> <recommended>: sets REPLY. Enter takes the recommended answer. Without a terminal, the question is
+# kept for printing later and the recommended answer is used to work out the plan.
+ask() {
+    local question=$1 recommended=$2
+    if (( yes )); then REPLY=$recommended; return 0; fi
+    if (( ! interactive )); then
+        unasked+=("$question [${recommended:-none}]")
+        REPLY=$recommended
+        return 0
+    fi
+    print -n -- "$question [${recommended:-none}] "
+    read -r REPLY || REPLY=''
+    [[ -n $REPLY ]] || REPLY=$recommended
+    return 0
+}
+
+# ask_yes <question> <yes|no>: succeeds for yes.
+ask_yes() {
+    while true; do
+        ask "$1" "$2"
+        case ${REPLY:l} in
+            (y|yes) return 0 ;;
+            (n|no) return 1 ;;
+        esac
+        print -u2 -- "Answer yes or no."
+    done
+}
+
+# ask_pick <question> <item>...: sets picked to the items chosen, all by default.
+ask_pick() {
+    local question=$1 n i ok
+    shift
+    local -a items=("$@") nums shown
+    picked=()
+    for (( i = 1; i <= $#items; i++ )); do shown+=("$i. $(tildify "${items[i]}")"); done
+    if (( interactive && ! yes )); then
+        print -- "$question"
+        print -rl -- "${shown[@]/#/  }"
+        question="Which? Numbers, all, or none"
+    elif (( ! yes )); then
+        question="$question ${(j:, :)shown} (numbers, all, or none)"
+    fi
+    while true; do
+        ask "$question" all
+        case ${REPLY:l} in
+            (all) picked=("${items[@]}"); return 0 ;;
+            (none) return 0 ;;
+        esac
+        nums=(${=REPLY//,/ })
+        ok=1
+        for n in $nums; do [[ $n == <1-> ]] && (( n <= $#items )) || ok=0; done
+        if (( ok && $#nums )); then
+            for n in $nums; do picked+=("${items[n]}"); done
+            return 0
+        fi
+        print -u2 -- "Answer with numbers from the list, all, or none."
+    done
+}
+
+# Prints the value given for code option $1 (--name value or --name=value), or fails.
+code_opt() {
+    local i
+    for (( i = 1; i <= $#code_opts; i++ )); do
+        case ${code_opts[i]} in
+            ($1=*) print -r -- "${code_opts[i]#*=}"; return 0 ;;
+            ($1) if (( i < $#code_opts )); then print -r -- "${code_opts[i+1]}"; return 0; fi ;;
+        esac
+    done
+    return 1
+}
+
+backup_name() { print -r -- "$1.bak-vscode-worktree-$stamp"; }
+
+backup() { [[ ! -e $1 ]] || cp -p -- "$1" "$(backup_name "$1")"; }
+
+# Prints the jq options that keep file $1's indentation.
+indent_of() {
+    local line spaces
+    for line in "${(@f)$(<$1)}"; do
+        if [[ $line == $'\t'* ]]; then print -- --tab; return 0; fi
+        if [[ $line == ' '* ]]; then
+            spaces=${line%%[^ ]*}
+            print -- --indent; print -- $(( $#spaces > 7 ? 7 : $#spaces ))
+            return 0
+        fi
+    done
+    print -- --indent; print -- 2
+}
+
+# json_edit <file> <jq program> <jq args>...: prints the edited JSON, or fails if the file isn't plain JSON.
+json_edit() {
+    local file=$1 program=$2
+    shift 2
+    if [[ -e $file ]]; then
+        jq $(indent_of $file) "$@" "$program" -- "$file" 2>/dev/null
+    else
+        jq --indent 2 "$@" "$program" <<<'{}' 2>/dev/null
+    fi
+}
+
+# same_json <file> <json>: succeeds when the file holds the same JSON.
+same_json() { [[ -e $1 && $(jq -S . -- "$1" 2>/dev/null) == $(jq -S . <<<"$2") ]]; }
+
+# write_json <file> <json>: backs the file up, then replaces it.
+write_json() {
+    local tmp
+    backup "$1"
+    mkdir -p -- "${1:h}"
+    tmp="$1.tmp.$$"
+    print -r -- "$2" >| "$tmp"
+    mv -f -- "$tmp" "$1"
+}
+
+file_change() { # file_change <file> <what>: a plan line naming the backup
+    if [[ -e $1 ]]; then
+        print -r -- "$2 in $(tildify $1) (backup: $(tildify $(backup_name $1)))"
+    else
+        print -r -- "$2 in $(tildify $1) (a new file)"
+    fi
+}
+
+# --- tools ---------------------------------------------------------------------------------------------------------
+
+(( $+commands[git] )) || die "git is missing; install Xcode's command line tools with xcode-select --install"
+if (( ! $+commands[jq] )); then
+    (( $+commands[brew] )) || die "jq is missing, which editing the settings files needs; install it (brew install jq), then run ./install again"
+    if ask_yes "jq is missing, which these questions and the settings edits need. Install it with Homebrew now?" yes; then
+        if (( interactive || yes )); then brew install jq; fi
+    else
+        die "jq is missing; install it, then run ./install again"
+    fi
+    if (( ! interactive && ! yes )); then
+        print -u2 -- "install: no terminal to ask on, so nothing was changed. Run ./install in a terminal, or ./install --yes."
+        print -u2 -- "  ${unasked[1]}"
+        exit 2
+    fi
+fi
+
+code_cmd=''
+if [[ -n ${CODE:-} ]]; then
+    code_cmd=$CODE
+elif (( $+commands[code] )); then
+    code_cmd=$commands[code]
+else
+    for app in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app" \
+        ${(f)"$(mdfind "kMDItemCFBundleIdentifier == 'com.microsoft.VSCode'" 2>/dev/null)"}; do
+        if [[ -x $app/Contents/Resources/app/bin/code ]]; then code_cmd=$app/Contents/Resources/app/bin/code; break; fi
+    done
+fi
+[[ -n $code_cmd ]] || die "can't find VS Code's code command; install VS Code, or set CODE to the command"
+
+user_data_dir=$(code_opt --user-data-dir) || user_data_dir="$HOME/Library/Application Support/Code"
+extensions_dir=$(code_opt --extensions-dir) || extensions_dir="$HOME/.vscode/extensions"
+profile_opt=$(code_opt --profile) || profile_opt=''
+
+# Runs code with the options given after --, dropping Node's deprecation warnings.
+run_code() {
+    local out code_status=0
+    out=$("$code_cmd" "${code_opts[@]}" "$@" 2>&1) || code_status=$?
+    out=${(F)${(@f)out}:#*(DEP0169|trace-deprecation)*}
+    [[ -z $out ]] || print -r -- "$out"
+    return $code_status
+}
+
+profile_label() {
+    local where="VS Code"
+    [[ -z $(code_opt --user-data-dir) ]] || where="VS Code with data folder $(tildify $user_data_dir)"
+    if [[ -n $1 ]]; then print -r -- "$where, profile $1"
+    elif [[ -n $profile_opt ]]; then print -r -- "$where, profile $profile_opt"
+    else print -r -- "$where, default profile"
+    fi
+}
+
+profile_args() { if [[ -n $1 ]]; then print -r -- --profile; print -r -- "$1"; fi; }
+
+# Prints the installed version of the extension in profile $1 ("" for the default or --profile), or nothing.
+installed_version() {
+    local listed line
+    listed=$("$code_cmd" "${code_opts[@]}" ${(f)"$(profile_args "$1")"} --list-extensions --show-versions 2>/dev/null) ||
+        return 0
+    for line in ${(f)listed}; do
+        if [[ ${line:l} == ${ext_id}@* ]]; then print -r -- "${line#*@}"; return 0; fi
+    done
+}
+
+# Succeeds when the installed extension folder holds the same files as this clone.
+installed_matches() {
+    local dir=$extensions_dir/$ext_id-$version
+    [[ -d $dir ]] && cmp -s $here/extension.js $dir/extension.js && cmp -s $here/bin/wt $dir/bin/wt &&
+        [[ $(jq -S 'del(.__metadata)' $here/package.json) == $(jq -S 'del(.__metadata)' $dir/package.json 2>/dev/null) ]]
+}
+
+# --- the extension -------------------------------------------------------------------------------------------------
+
+typeset -a profiles=('')
+storage="$user_data_dir/User/globalStorage/storage.json"
+if [[ -z $profile_opt && -f $storage ]]; then
+    profiles+=(${(f)"$(jq -r '.userDataProfiles // [] | .[] | select((.location // "") | startswith("builtin/") | not) | .name' \
+        -- "$storage" 2>/dev/null)"})
+fi
+
+typeset -a ext_targets
+if (( uninstall )); then
+    for p in "${profiles[@]}"; do [[ -z $(installed_version "$p") ]] || ext_targets+=("$p"); done
+    if (( $#ext_targets > 1 )); then
+        ask_pick "Remove the Worktree extension from which VS Code profiles?" "${ext_targets[@]/#%/Default}"
+        ext_targets=("${(@)picked/#%Default/}")
+    elif (( $#ext_targets )) && ! ask_yes "Remove the Worktree extension from $(profile_label "${ext_targets[1]}")?" yes; then
+        ext_targets=()
+    fi
+    for p in "${ext_targets[@]}"; do
+        plan+=("Uninstall the Worktree extension from $(profile_label "$p")")
+        actions+=("run_code \${(f)\"\$(profile_args ${(q)p})\"} --uninstall-extension $ext_id")
+        needs_reload=1
+    done
+else
+    if (( $#profiles > 1 )); then
+        ask_pick "Install the Worktree extension into which VS Code profiles?" Default "${(@)profiles[2,-1]}"
+        ext_targets=("${(@)picked/#%Default/}")
+    else
+        ext_targets=('')
+    fi
+    for p in "${ext_targets[@]}"; do
+        current=$(installed_version "$p")
+        if [[ $current == $version ]] && installed_matches; then
+            settled+=("The Worktree extension $version in $(profile_label "$p")")
+            continue
+        fi
+        if [[ -n $current ]]; then
+            plan+=("Replace the Worktree extension $current with $version in $(profile_label "$p")")
+        else
+            plan+=("Install the Worktree extension $version into $(profile_label "$p")")
+        fi
+        actions+=("install_extension ${(q)p}")
+        needs_reload=1
+    done
+fi
+
+if (( ! uninstall && needs_reload )) && (( ! $+commands[npx] )); then
+    (( $+commands[brew] )) || die "Node is missing, which packaging the extension needs; install it from nodejs.org, then run ./install again"
+    ask_yes "Node is missing, which packaging the extension needs. Install it with Homebrew?" yes ||
+        die "Node is missing; install it, then run ./install again"
+    plan=("Install Node with Homebrew (brew install node)" "${plan[@]}")
+    actions=("brew install node" "${actions[@]}")
+fi
+
+vsix=''
+trap '[[ -z $vsix ]] || rm -rf -- ${vsix:h}' EXIT
+install_extension() {
+    if [[ -z $vsix ]]; then
+        vsix=$(mktemp -d)/vscode-worktree.vsix
+        print -- "Packaging the extension with $vsce…"
+        local out
+        out=$(cd $here && npx --yes $vsce package --out $vsix </dev/null 2>&1) || { print -r -- "$out"; die "packaging failed"; }
+    fi
+    run_code ${(f)"$(profile_args "$1")"} --install-extension $vsix --force
+}
+
+# --- the Claude Code hooks -----------------------------------------------------------------------------------------
+
+agent=$here/bin/agent-status
+if [[ $agent != *[^A-Za-z0-9_./-]* ]]; then
+    hook_cmd="$(tildify $agent) claude-hook"
+else
+    hook_cmd="${(qq)agent} claude-hook"
+fi
+jq_hooks_common='
+def ours: (.command? // "") | type == "string" and test("agent-status[\"'"'"']? claude-hook$");
+def strip: if any(.hooks[]?; ours) then (.hooks |= map(select(ours | not))) | select(.hooks | length > 0) else . end;'
+jq_add_hooks=$jq_hooks_common'
+def entry($m): {hooks: [{type: "command", command: $cmd, timeout: 5}]} + (if $m == null then {} else {matcher: $m} end);
+def put($e; $m):
+    (.hooks[$e] // []) as $groups
+    | if any($groups[]; (.matcher // null) == $m and any(.hooks[]?; ours)) then
+        .hooks[$e] = [$groups[] | if (.matcher // null) == $m
+            then .hooks |= map(if ours then .command = $cmd | .timeout = 5 else . end) else strip end]
+      else
+        .hooks[$e] = [($groups[] | strip), entry($m)]
+      end;
+.hooks = (.hooks // {}) | reduce $events[] as $ev (.; put($ev.e; $ev.m))'
+jq_remove_hooks=$jq_hooks_common'
+([.hooks[]? | .[]? | .hooks[]? | ours] | any) as $had
+| if $had then
+    .hooks |= with_entries(if any(.value[]?; any(.hooks[]?; ours)) then (.value |= [.[] | strip]) | select(.value | length > 0) else . end)
+    | if .hooks == {} then del(.hooks) else . end
+  else . end'
+
+has_our_hooks() { [[ -f $1 ]] && jq -e "$jq_hooks_common [.hooks[]? | .[]? | .hooks[]? | ours] | any" -- "$1" >/dev/null 2>&1; }
+
+typeset -a candidates
+if (( $#claude_dirs )); then
+    candidates=("${claude_dirs[@]}")
+else
+    typeset -a found
+    typeset -A seen
+    [[ -n ${CLAUDE_CONFIG_DIR:-} && -d $CLAUDE_CONFIG_DIR ]] && found+=(${CLAUDE_CONFIG_DIR:a})
+    [[ -d $HOME/.claude ]] && found+=($HOME/.claude)
+    for d in $HOME/.claude?*(N/); do [[ -f $d/settings.json ]] && found+=($d); done
+    for d in "${found[@]}"; do
+        [[ -z ${seen[${d:A}]:-} ]] || continue
+        seen[${d:A}]=1
+        if (( uninstall )); then has_our_hooks $d/settings.json && candidates+=($d)
+        else candidates+=($d)
+        fi
+    done
+    if (( $#candidates )); then
+        if (( uninstall )); then
+            ask_pick "Remove the agent-status hooks from which Claude Code folders?" "${candidates[@]}"
+        else
+            ask_pick "Add the agent-status hooks, which report each session's state to Worktree, to which Claude Code folders?" "${candidates[@]}"
+        fi
+        candidates=("${picked[@]}")
+    elif (( ! uninstall )); then
+        settled+=("No Claude Code folder found, so no hooks to add (run ./install again after installing Claude Code)")
+    fi
+fi
+
+for d in "${candidates[@]}"; do
+    f=$d/settings.json
+    if (( uninstall )); then
+        has_our_hooks $f || continue
+        new=$(json_edit $f "$jq_remove_hooks") || die "can't read $(tildify $f) as JSON; remove the agent-status hooks yourself"
+        plan+=("$(file_change $f "Remove the agent-status hooks")")
+    else
+        new=$(json_edit $f "$jq_add_hooks" --arg cmd "$hook_cmd" --argjson events "$hook_events") ||
+            die "can't read $(tildify $f) as JSON; fix it or leave the folder out"
+        if same_json $f "$new"; then
+            settled+=("The agent-status hooks in $(tildify $f)")
+            continue
+        fi
+        if has_our_hooks $f; then
+            plan+=("$(file_change $f "Point the agent-status hooks at $(tildify $agent)")")
+        else
+            plan+=("$(file_change $f "Add the agent-status hooks beside any already there")")
+        fi
+    fi
+    actions+=("write_json ${(q)f} ${(q)new}")
+    needs_restart=1
+done
+
+# --- the OpenCode plugin -------------------------------------------------------------------------------------------
+
+jq_plugin_common='def ours: type == "string" and test("(^|/)opencode-agent-status/?$");'
+jq_add_plugin=$jq_plugin_common'
+.plugins = ((.plugins // []) | if any(.[]; ours) then map(if ours then $dir else . end) else . + [$dir] end
+    | reduce .[] as $x ([]; if $x == $dir and any(.[]; . == $dir) then . else . + [$x] end))'
+jq_remove_plugin=$jq_plugin_common'.plugins |= map(select(ours | not))'
+
+reload_opencode() {
+    if (( $+commands[opencode] )) && opencode --help 2>&1 | grep -q '^ *reload'; then
+        opencode reload || print -- "opencode reload failed; OpenCode loads the plugin the next time its service starts."
+    fi
+}
+
+if [[ -f $oc_config ]]; then
+    oc_major=''
+    if (( $+commands[opencode] )); then
+        [[ $(opencode --version 2>/dev/null) =~ '([0-9]+)\.[0-9]+' ]] && oc_major=$match[1]
+    fi
+    if ! jq -e . -- $oc_config >/dev/null 2>&1; then
+        (( uninstall )) || settled+=("Not added: the OpenCode plugin, since $(tildify $oc_config) isn't plain JSON; add $(tildify $oc_plugin) to its plugins yourself")
+    elif (( uninstall )); then
+        if jq -e "$jq_plugin_common any(.plugins[]?; ours)" -- $oc_config >/dev/null &&
+            ask_yes "Remove the agent-status plugin from OpenCode?" yes; then
+            new=$(json_edit $oc_config "$jq_remove_plugin")
+            plan+=("$(file_change $oc_config "Remove the agent-status plugin from plugins"), then opencode reload")
+            actions+=("write_json ${(q)oc_config} ${(q)new}" reload_opencode)
+        fi
+    elif [[ -n $oc_major && $oc_major -lt 2 ]] || { [[ -z $oc_major ]] && jq -e 'has("plugin") and (has("plugins") | not)' -- $oc_config >/dev/null; }; then
+        settled+=("Not added: the OpenCode plugin, which needs OpenCode 2 or later")
+    else
+        new=$(json_edit $oc_config "$jq_add_plugin" --arg dir "$oc_plugin")
+        if same_json $oc_config "$new"; then
+            settled+=("The agent-status plugin in $(tildify $oc_config)")
+        elif ask_yes "Add the agent-status plugin, which reports each OpenCode session's state to Worktree, to OpenCode?" yes; then
+            plan+=("$(file_change $oc_config "Add $(tildify $oc_plugin) to plugins"), then opencode reload")
+            actions+=("write_json ${(q)oc_config} ${(q)new}" reload_opencode)
+        fi
+    fi
+fi
+
+# --- git settings --------------------------------------------------------------------------------------------------
+
+git_setting() { git config --global --get "$1" 2>/dev/null || true; }
+
+if (( uninstall )); then
+    for key in wt.roots wt.branchPrefix; do
+        value=$(git_setting $key)
+        if [[ -n $value ]] && ask_yes "Remove the $key git setting ($value)?" yes; then
+            plan+=("Remove $key ($value) from your global git config: git config --global --unset $key")
+            actions+=("git config --global --unset $key")
+        fi
+    done
+else
+    current=$(git_setting wt.roots)
+    recommended=$current
+    [[ -n $recommended || ! -d $HOME/repos ]] || recommended='~/repos'
+    if [[ -n ${WT_ROOTS:-} ]] && (( interactive && ! yes )); then
+        print -- "WT_ROOTS is set in this shell ($WT_ROOTS), and wt uses it instead of the setting below."
+    fi
+    ask "Folders that hold your repos, which Worktree: List searches; separate several with colons, or - for none" "$recommended"
+    value=${REPLY:#-}
+    if [[ $value != $current ]]; then
+        if [[ -n $value ]]; then
+            plan+=("Set wt.roots to $value in your global git config${current:+ (now $current)}")
+            actions+=("git config --global wt.roots ${(q)value}")
+        else
+            plan+=("Remove wt.roots ($current) from your global git config")
+            actions+=("git config --global --unset wt.roots")
+        fi
+    elif [[ -n $value ]]; then
+        settled+=("wt.roots in your global git config: $value")
+    fi
+
+    current=$(git_setting wt.branchPrefix)
+    recommended=$current
+    if [[ -z $recommended ]] && (( $+commands[gh] )); then
+        login=$(gh config get -h github.com user 2>/dev/null) || login=''
+        [[ -z $login ]] || recommended=$login/
+    fi
+    ask "Prefix that Worktree: Create puts at the start of a new branch's name, or - for none" "$recommended"
+    value=${REPLY:#-}
+    if [[ $value != $current ]]; then
+        if [[ -n $value ]]; then
+            plan+=("Set wt.branchPrefix to $value in your global git config${current:+ (now $current)}")
+            actions+=("git config --global wt.branchPrefix ${(q)value}")
+        else
+            plan+=("Remove wt.branchPrefix ($current) from your global git config")
+            actions+=("git config --global --unset wt.branchPrefix")
+        fi
+    elif [[ -n $value ]]; then
+        settled+=("wt.branchPrefix in your global git config: $value")
+    fi
+fi
+
+# --- wt on the command line ----------------------------------------------------------------------------------------
+
+wt_target=$here/bin/wt
+link_dir=''
+for d in $HOME/.local/bin $HOME/bin; do
+    if (( ${path[(Ie)$d]} )); then link_dir=$d; break; fi
+done
+our_link=0 our_line=0 on_path=0
+if [[ -n $link_dir && -L $link_dir/wt && ${${:-$link_dir/wt}:A} == ${wt_target:A} ]]; then our_link=1; fi
+if [[ -f $zshrc ]] && (( ${${(f)"$(<$zshrc)"}[(Ie)$path_line]} )); then our_line=1; fi
+found_wt=$(whence -p wt 2>/dev/null) || found_wt=''
+if [[ -n $found_wt && ${found_wt:A} == ${wt_target:A} ]]; then on_path=1; fi
+
+remove_path_line() {
+    local line
+    local -a kept
+    for line in "${(@f)$(<$zshrc)}"; do
+        if [[ $line == "$path_comment" ]]; then
+            if (( $#kept )) && [[ -z ${kept[-1]} ]]; then kept[-1]=(); fi
+            continue
+        fi
+        [[ $line == "$path_line" ]] || kept+=("$line")
+    done
+    backup $zshrc
+    print -rl -- "${kept[@]}" >| $zshrc
+}
+
+add_path_line() {
+    backup $zshrc
+    print -rl -- '' "$path_comment" "$path_line" >> $zshrc
+}
+
+if (( uninstall )); then
+    if (( our_link )) && ask_yes "Remove the wt link in $(tildify $link_dir)?" yes; then
+        plan+=("Remove the link $(tildify $link_dir/wt)")
+        actions+=("rm -f -- ${(q)link_dir}/wt")
+    fi
+    if (( our_line )) && ask_yes "Remove the line that puts $(tildify $here/bin) on PATH from $(tildify $zshrc)?" yes; then
+        plan+=("$(file_change $zshrc "Remove the PATH line for wt")")
+        actions+=(remove_path_line)
+    fi
+elif (( our_link || our_line || on_path )); then
+    settled+=("wt on the command line")
+elif [[ -n $link_dir ]]; then
+    if [[ -e $link_dir/wt && ! -L $link_dir/wt ]]; then
+        settled+=("Not linked: $(tildify $link_dir/wt) already exists and isn't a link; run $(tildify $wt_target) by its path")
+    elif ask_yes "Link wt into $(tildify $link_dir), which is on your PATH, so a terminal can run it?" yes; then
+        if [[ -L $link_dir/wt ]]; then
+            plan+=("Replace the link $(tildify $link_dir/wt) (now to $(readlink $link_dir/wt)) with one to $(tildify $wt_target)")
+        else
+            plan+=("Link $(tildify $link_dir/wt) to $(tildify $wt_target)")
+        fi
+        actions+=("mkdir -p -- ${(q)link_dir}" "ln -sfn -- ${(q)wt_target} ${(q)link_dir}/wt")
+    fi
+elif [[ $here == *[\"\$\`\\]* ]]; then
+    settled+=("Not added to PATH: the clone's path holds a quote, \$, backquote, or backslash; run $(tildify $wt_target) by its path")
+elif ask_yes "Put $(tildify $here/bin) on PATH in $(tildify $zshrc), so a terminal can run wt?" yes; then
+    plan+=("$(file_change $zshrc "Add $path_line")")
+    actions+=(add_path_line)
+fi
+
+if (( uninstall )) && [[ -d $status_dir ]] && ask_yes "Remove the session files in $(tildify $status_dir)?" yes; then
+    plan+=("Remove $(tildify $status_dir)")
+    actions+=("rm -rf -- ${(q)status_dir}")
+fi
+
+# --- the plan ------------------------------------------------------------------------------------------------------
+
+if (( $#settled )); then
+    print -- ""
+    (( uninstall )) && print -- "Left alone:" || print -- "Already set up, or left alone:"
+    for line in "${settled[@]}"; do print -r -- "  - $line"; done
+fi
+if (( ! $#plan )); then
+    print -- ""
+    print -- "Nothing to change."
+    exit 0
+fi
+print -- ""
+print -- "Changes:"
+for (( i = 1; i <= $#plan; i++ )); do print -r -- "  $i. ${plan[i]}"; done
+print -- ""
+
+if (( ! yes && ! interactive )); then
+    print -u2 -- "No terminal to ask on, so nothing was changed. Run ./install in a terminal, or ./install --yes to take"
+    print -u2 -- "the recommended answers, which give the changes above. The questions:"
+    for line in "${unasked[@]}"; do print -u2 -r -- "  - $line"; done
+    exit 2
+fi
+ask_yes "Make these changes?" yes || { print -- "Nothing was changed."; exit 1; }
+
+for a in "${actions[@]}"; do eval "$a"; done
+
+print -- ""
+print -- "Done."
+if (( ! uninstall )) && [[ -n $link_dir && -L $link_dir/wt ]]; then
+    rehash
+    found_wt=$(whence -p wt 2>/dev/null) || found_wt=''
+    if [[ -n $found_wt && ${found_wt:A} != ${wt_target:A} ]]; then
+        print -- "Another wt comes before $(tildify $link_dir) on PATH, so a terminal runs $(tildify $found_wt) instead."
+    fi
+fi
+if (( needs_reload || needs_restart )); then
+    print -- "Not done here:"
+    (( needs_reload )) && print -- "  - Reload each open VS Code window (Developer: Reload Window) so it runs the extension change."
+    (( needs_restart )) && print -- "  - Restart Claude Code sessions that are already running; a session reads its hooks when it starts."
+fi
+if (( uninstall )); then
+    print -- "If you let Worktree change your own window.title or git.detectWorktrees setting, it stays; edit it in Settings."
+elif (( needs_reload )); then
+    print -- "If your own window.title setting leaves out the agent counts, Worktree asks about it once in each profile."
+fi

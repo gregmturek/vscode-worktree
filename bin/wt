@@ -1,0 +1,569 @@
+#!/bin/zsh
+# wt: create, park, list, and remove git worktrees kept at <main checkout>.worktrees/<name>. help_text holds the
+# documentation that wt --help and wt <command> --help print.
+
+emulate -L zsh
+setopt err_exit no_unset pipe_fail
+
+die() { print -u2 -- "wt: $1"; exit 1; }
+say() { print -u2 -- "wt: $1"; }
+
+# Prints the help for command $1, or the overview when $1 is empty. Each command's help starts with its usage
+# lines, which the overview and usage reuse, so they end at the first empty line.
+help_text() {
+    case ${1:-} in
+        (create) cat <<'EOF'
+usage: wt create [--no-open] [--from <ref>] <branch> [name]
+       wt create --here [--from <ref>] <branch>
+
+Makes a worktree for <branch> at <main checkout>.worktrees/<name> and opens it in a new VS Code
+window. It fetches origin first. It prints the worktree's path, and nothing else, on stdout;
+progress and errors go to stderr.
+
+  <branch>      a local branch, a branch on origin, or a new branch. A new branch starts from
+                origin's default branch (origin/HEAD, else origin/main) and doesn't track a branch
+                on origin until you push it with git push -u.
+  [name]        the folder's name, without a /. Defaults to the repo's name, then _<repo>,
+                __<repo>, and so on when taken.
+  --from <ref>  start a new branch from <ref> instead: a local branch, origin/<branch>, a tag, or
+                a commit. As in git, a bare name means the local branch. Refused for a branch
+                that already exists locally or on origin, since wt checks that branch out.
+  --no-open     don't open VS Code. Otherwise wt runs code -n, which needs VS Code's code
+                command on PATH and opens the folder in the VS Code whose terminal ran wt.
+  --here        start the branch in the worktree you're in instead of a new folder, and open
+                nothing. That worktree must be parked (see wt park --help) and have no
+                uncommitted or untracked changes.
+
+A new folder gets a copy of each file in the main checkout that the main checkout's
+.worktreeinclude file matches (gitignore syntax) and git ignores, such as .env. Claude Code and
+Conductor copy by the same rule. --here copies nothing, since a parked worktree still has its own.
+
+Example: wt create --from origin/dev yourname/feature
+EOF
+            ;;
+        (park) cat <<'EOF'
+usage: wt park [--keep-branch] [name|branch|path]
+
+Finishes a worktree's branch but keeps the folder for your next branch. It fetches origin, then
+moves the worktree to the latest commit of origin's default branch with no branch checked out (a
+detached HEAD), since a branch can be checked out in only one worktree and the main checkout
+usually has the default branch. Then wt create --here starts the next branch in it. Parking a
+parked worktree moves it to the latest commit.
+
+  [name|branch|path]  the worktree's folder name under <main checkout>.worktrees/, the branch it
+                      has checked out, or its path. Defaults to the worktree you're in.
+  --keep-branch       keep the branch it moved off. Otherwise wt deletes that branch when every
+                      commit on it is on origin, and keeps it, saying why, when some aren't.
+                      origin's default branch is always kept.
+
+It refuses the main checkout, a Conductor workspace, and a worktree with uncommitted or untracked
+changes.
+EOF
+            ;;
+        (ls) cat <<'EOF'
+usage: wt ls [--all] [--tsv]   (or wt list)
+
+Lists the current repo's checkouts, meaning its main checkout and each worktree, with the branch,
+the kind (main checkout, Conductor workspace, or worktree), uncommitted changes, and the number of
+commits not on origin.
+
+  --all  list every repo that has more than its main checkout, found at any depth under the
+         folders in $WT_ROOTS, else in the wt.roots git setting (colon-separated, such as
+         ~/repos:~/src). It doesn't look for repos inside a repo, and it skips hidden folders,
+         symlinks, and bare repos. --all is also the default outside a repo.
+  --tsv  print one tab-separated row per checkout, with no grouping or headers. The fields are
+         repo, path, branch (empty with no branch checked out), kind (main, conductor, or
+         worktree), changes (clean, dirty, or missing), the number of commits not on origin
+         (empty without a branch or an origin), and name (the folder's name, or a Conductor
+         workspace's name).
+EOF
+            ;;
+        (rm) cat <<'EOF'
+usage: wt rm [--force] [--keep-branch] <name|branch|path>   (or wt remove)
+
+Removes a worktree, then fetches origin and deletes the worktree's branch when every commit on it
+is on origin. Otherwise it keeps the branch and says why. origin's default branch is always kept.
+
+  <name|branch|path>  the worktree's folder name under <main checkout>.worktrees/, the branch it
+                      has checked out, or its path.
+  --force             remove it even with uncommitted or untracked changes, which are lost.
+  --keep-branch       keep the branch.
+
+It refuses the main checkout and Conductor workspaces; archive those in Conductor instead.
+EOF
+            ;;
+        (*)
+            print_usage
+            cat <<'EOF'
+
+Creates, parks, lists, and removes git worktrees, which it keeps in <main checkout>.worktrees/,
+beside the folder you cloned the repo into. Run it from anywhere inside a repo or one of its
+worktrees.
+
+  create  make a worktree for a new or existing branch, and open it in a new VS Code window
+  park    finish a worktree's branch but keep the folder for your next branch
+  ls      list worktrees, marking uncommitted changes and commits not on origin
+  rm      remove a worktree and its branch
+
+Examples:
+  wt create yourname/fix-login    start a new branch from origin's default branch in a new worktree
+  wt park                         finish the branch in the worktree you're in, keeping the folder
+  wt create --here yourname/next  start the next branch in that parked folder
+  wt ls --all                     list the worktrees of every repo under the folders in wt.roots
+
+Run wt <command> --help for a command's options. More:
+https://github.com/gregmturek/vscode-worktree#worktrees-on-the-command-line
+EOF
+            ;;
+    esac
+}
+
+# Prints the usage lines of command $1, or of every command when $1 is empty.
+print_usage() {
+    local c line
+    local -a cmds lines
+    if [[ -n ${1:-} ]]; then cmds=($1); else cmds=(create park ls rm); fi
+    for c in $cmds; do
+        for line in "${(@f)$(help_text $c)}"; do
+            [[ -n $line ]] || break
+            line=${line#usage: }
+            lines+=("${line#       }")
+        done
+    done
+    print -r -- "usage: ${lines[1]}"
+    for line in "${(@)lines[2,-1]}"; do print -r -- "       $line"; done
+}
+
+# For a mistake in the arguments: prints command $1's usage lines (every command's when $1 is empty) and where
+# to find more on stderr, and exits 1.
+usage() {
+    {
+        print_usage "${1:-}"
+        print -r -- "Run wt ${1:+$1 }--help for details."
+    } >&2
+    exit 1
+}
+
+# Sets wt_paths and wt_branches, one entry per worktree of the repo at $1 ("" for a detached HEAD).
+read_worktrees() {
+    local line
+    wt_paths=() wt_branches=()
+    for line in "${(@f)$(git -C "$1" worktree list --porcelain)}"; do
+        case $line in
+            ("worktree "*) wt_paths+=("${line#worktree }"); wt_branches+=("") ;;
+            ("branch refs/heads/"*) wt_branches[-1]=${line#branch refs/heads/} ;;
+        esac
+    done
+}
+
+# Sets main, repo, and root for the repo containing $1 (default: the current directory).
+find_repo() {
+    local common_dir
+    common_dir=$(git -C "${1:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not inside a git repository"
+    [[ ${common_dir:t} == .git ]] || die "$common_dir is a bare repository; run wt from a repo with a main checkout"
+    main=${common_dir:h}
+    repo=${main:t}
+    root="$main.worktrees"
+}
+
+fetch_origin() {
+    git -C "$main" fetch --quiet origin 2>/dev/null || say "couldn't fetch origin; using what's already fetched"
+}
+
+# Prints origin's default branch as origin/<name>: origin/HEAD's target, else origin/main.
+default_base() {
+    git -C "$main" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || print -r -- origin/main
+}
+
+# Sets main, repo, root, dest, and dest_branch ("" for a detached HEAD) for the worktree named by $1: a folder
+# name under $root, the branch it has checked out, or its path. With no $1, the worktree holding the current
+# directory.
+find_worktree() {
+    local target=${1:-} i found=0
+    local -a wt_paths wt_branches
+    dest="" dest_branch=""
+    if [[ -z $target ]]; then
+        find_repo
+        dest=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a worktree"
+        dest=${dest:A}
+    elif [[ ( $target == */* || $target == . || $target == .. ) && -d $target ]]; then
+        find_repo "$target"
+        dest=${target:A}
+    else
+        find_repo
+    fi
+    read_worktrees "$main"
+    if [[ -z $dest && $target != */* && -d $root/$target ]]; then
+        dest=${root:A}/$target
+    elif [[ -z $dest ]]; then
+        for i in {1..${#wt_paths}}; do
+            [[ ${wt_branches[i]} == $target ]] && dest=${wt_paths[i]:A}
+        done
+        [[ -n $dest ]] || die "no worktree of $repo is named '$target' or has it checked out; wt ls lists them"
+    fi
+    for i in {1..${#wt_paths}}; do
+        if [[ ${wt_paths[i]:A} == $dest ]]; then found=1; dest_branch=${wt_branches[i]}; fi
+    done
+    (( found )) || die "$dest isn't a worktree of $main"
+}
+
+is_conductor() { [[ $1 == ${HOME:A}/conductor/* ]]; }
+
+is_dirty() { [[ -n $(git -C "$1" status --porcelain 2>/dev/null) ]]; }
+
+# Copies into the new worktree $1 the main checkout's files that .worktreeinclude matches and git ignores, leaving
+# alone any file the worktree already has.
+copy_included() {
+    local dest=$1 list=$main/.worktreeinclude f
+    local -a files
+    integer copied=0
+    [[ -f $list ]] || return 0
+    files=(${(0)"$(git -C "$main" ls-files -z --others --ignored --exclude-from="$list" 2>/dev/null |
+        git -C "$main" check-ignore -z --stdin 2>/dev/null || true)"})
+    for f in $files; do
+        [[ ! -e $dest/$f ]] || continue
+        if mkdir -p -- "${${:-$dest/$f}:h}" && cp -p -- "$main/$f" "$dest/$f"; then
+            (( copied += 1 ))
+        else
+            say "couldn't copy $f from the main checkout"
+        fi
+    done
+    (( copied == 0 )) || say "copied $copied ignored file(s) that .worktreeinclude lists from the main checkout"
+}
+
+# Deletes local branch $1 when every commit on it is on origin, and otherwise keeps it and says why.
+# origin's default branch is always kept. Expects origin to be fetched already.
+drop_branch() {
+    local branch=$1 unpushed
+    if [[ $branch == ${$(default_base)#origin/} ]]; then
+        say "kept branch $branch: it's origin's default branch"
+        return 0
+    fi
+    unpushed=$(git -C "$main" rev-list --count "refs/heads/$branch" --not --remotes=origin)
+    if (( unpushed == 0 )); then
+        git -C "$main" branch --quiet -D "$branch"
+        say "deleted branch $branch (all of its commits are on origin)"
+    else
+        say "kept branch $branch: $unpushed commit(s) aren't on origin"
+    fi
+}
+
+create() {
+    local open=1 here=0 from="" branch name dest dest_branch kind base done_msg
+    while [[ ${1:-} == --* ]]; do
+        case $1 in
+            (--no-open) open=0 ;;
+            (--here) here=1 ;;
+            (--from)
+                [[ -n ${2:-} && ${2:-} != -* ]] || die "--from needs a ref: a local branch, origin/<branch>, a tag, or a commit"
+                from=$2
+                shift
+                ;;
+            (*) say "unknown option '$1'"; usage create ;;
+        esac
+        shift
+    done
+    if [[ $# -lt 1 || $# -gt 2 ]]; then usage create; fi
+    branch=$1
+    name=${2:-}
+
+    if (( here )); then
+        [[ -z $name ]] || die "--here uses the current worktree, so it takes no folder name"
+        find_worktree
+        [[ $dest != ${main:A} ]] || die "$dest is the main checkout; --here only works in a parked worktree"
+        ! is_conductor "$dest" || die "$dest is a Conductor workspace, whose branches Conductor manages"
+        [[ -z $dest_branch ]] || die "$dest is on $dest_branch; park it first with wt park"
+        ! is_dirty "$dest" || die "$dest has uncommitted or untracked changes; commit, stash, or discard them first"
+    else
+        find_repo
+    fi
+    git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "'$branch' is not a valid branch name"
+
+    if (( ! here )); then
+        if [[ -n $name ]]; then
+            [[ $name != */* ]] || die "the name can't contain '/'"
+            [[ ! -e "$root/$name" ]] || die "$root/$name already exists"
+        else
+            name=$repo
+            while [[ -e "$root/$name" ]]; do name="_$name"; done
+        fi
+        dest="$root/$name"
+    fi
+
+    fetch_origin
+    if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then
+        kind=local
+    elif git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+        kind=origin
+    else
+        kind=new
+    fi
+
+    if [[ $kind == new ]]; then
+        if [[ -n $from ]]; then
+            base=$from
+        else
+            base=$(default_base)
+        fi
+        if ! git -C "$main" rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            if [[ -n $from ]] && git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$from"; then
+                die "there's no local $from to start the new branch from; for origin's, pass --from origin/$from"
+            fi
+            die "can't find $base to start the new branch from"
+        fi
+    elif [[ -n $from ]]; then
+        if [[ $kind == local ]]; then
+            die "$branch already exists locally, so wt checks it out; --from only applies to a new branch"
+        fi
+        die "$branch already exists on origin, so wt checks it out; --from only applies to a new branch"
+    fi
+
+    exec 3>&1 1>&2
+    if (( here )); then
+        case $kind in
+            (local) git -C "$dest" switch "$branch" ;;
+            (origin) git -C "$dest" switch --track -c "$branch" "origin/$branch" ;;
+            (new) git -C "$dest" switch --no-track -c "$branch" "$base" ;;
+        esac
+    else
+        mkdir -p "$root"
+        case $kind in
+            (local) git -C "$main" worktree add "$dest" "$branch" ;;
+            (origin) git -C "$main" worktree add --track -b "$branch" "$dest" "origin/$branch" ;;
+            (new) git -C "$main" worktree add --no-track -b "$branch" "$dest" "$base" ;;
+        esac
+        copy_included "$dest"
+    fi
+
+    done_msg="created $dest on $branch"
+    if (( here )); then done_msg="switched $dest to $branch"; fi
+    if [[ $kind == new ]]; then done_msg+=", a new branch from $base"; fi
+    say "$done_msg"
+    if (( open && ! here )); then
+        if (( $+commands[code] )); then
+            code -n "$dest"
+        else
+            say "'code' isn't on PATH; open $dest yourself"
+        fi
+    fi
+    print -u3 -- "$dest"
+}
+
+remove() {
+    local force=0 keep=0 dest dest_branch
+    while [[ ${1:-} == --* ]]; do
+        case $1 in
+            (--force) force=1 ;;
+            (--keep-branch) keep=1 ;;
+            (*) say "unknown option '$1'"; usage rm ;;
+        esac
+        shift
+    done
+    if [[ $# -ne 1 ]]; then usage rm; fi
+
+    find_worktree "$1"
+    [[ $dest != ${main:A} ]] || die "$dest is the main checkout; wt only removes worktrees"
+    ! is_conductor "$dest" || die "$dest is a Conductor workspace; archive it in Conductor instead"
+    if (( ! force )) && is_dirty "$dest"; then
+        die "$dest has uncommitted or untracked changes; pass --force to discard them"
+    fi
+
+    exec 3>&1 1>&2
+    if (( force )); then
+        git -C "$main" worktree remove --force "$dest"
+    else
+        git -C "$main" worktree remove "$dest"
+    fi
+    say "removed $dest"
+    [[ ${dest:h} == ${root:A} ]] && rmdir "$root" 2>/dev/null || true
+
+    if [[ -z $dest_branch ]]; then
+        return 0
+    elif (( keep )); then
+        say "kept branch $dest_branch"
+        return 0
+    fi
+    fetch_origin
+    drop_branch "$dest_branch"
+}
+
+park() {
+    local keep=0 dest dest_branch base
+    while [[ ${1:-} == --* ]]; do
+        case $1 in
+            (--keep-branch) keep=1 ;;
+            (*) say "unknown option '$1'"; usage park ;;
+        esac
+        shift
+    done
+    if [[ $# -gt 1 ]]; then usage park; fi
+
+    find_worktree "${1:-}"
+    [[ $dest != ${main:A} ]] || die "$dest is the main checkout; wt only parks worktrees"
+    ! is_conductor "$dest" || die "$dest is a Conductor workspace, whose branches Conductor manages"
+    ! is_dirty "$dest" || die "$dest has uncommitted or untracked changes; commit, stash, or discard them first"
+
+    fetch_origin
+    base=$(default_base)
+    git -C "$main" rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "can't find $base to park at"
+    exec 1>&2
+    git -C "$dest" switch --quiet --detach "$base"
+    say "parked $dest at $base ($(git -C "$dest" log -1 --format='%h %s'))"
+
+    if [[ -z $dest_branch ]]; then
+        return 0
+    elif (( keep )); then
+        say "kept branch $dest_branch"
+        return 0
+    fi
+    drop_branch "$dest_branch"
+}
+
+# Prints one tab-separated row per worktree of the repo at $1:
+# repo, path, branch, kind (main, conductor, worktree), changes (dirty, clean, missing), unpushed commit count,
+# and name: the folder's name, or for a Conductor workspace the newest name link beside it.
+list_rows() {
+    local repo_main=$1 wt_path="" wt_branch="" kind changes unpushed name link i
+    local -a wt_paths wt_branches
+    read_worktrees "$repo_main"
+    (( ${#wt_paths} > 1 || ! list_all )) || return 0
+
+    for i in {1..${#wt_paths}}; do
+        wt_path=${wt_paths[i]}
+        wt_branch=${wt_branches[i]}
+        if [[ ${wt_path:A} == ${repo_main:A} ]]; then
+            kind=main
+        elif [[ ${wt_path:A:h:h} == ${HOME:A}/conductor/workspaces ]]; then
+            kind=conductor
+        else
+            kind=worktree
+        fi
+        if [[ ! -d $wt_path ]]; then
+            changes=missing
+        elif [[ -n $(git -C "$wt_path" status --porcelain 2>/dev/null) ]]; then
+            changes=dirty
+        else
+            changes=clean
+        fi
+        name=${wt_path:t}
+        if [[ $kind == conductor ]]; then
+            for link in ${wt_path:h}/*(N@om); do
+                if [[ ${link:A} == ${wt_path:A} ]]; then name=${link:t}; break; fi
+            done
+        fi
+        unpushed=""
+        if [[ -n $wt_branch ]] && git -C "$repo_main" remote get-url origin >/dev/null 2>&1; then
+            unpushed=$(git -C "$repo_main" rev-list --count "refs/heads/$wt_branch" --not --remotes=origin 2>/dev/null) || unpushed=""
+        fi
+        print -r -- "${repo_main:t}"$'\t'"$wt_path"$'\t'"${wt_branch:-(detached)}"$'\t'"$kind"$'\t'"$changes"$'\t'"$unpushed"$'\t'"$name"
+    done
+}
+
+# Appends to repos every main checkout at any depth below $1, without descending into repos.
+find_repos() {
+    local d
+    for d in $1/*(/N); do
+        [[ -L $d ]] && continue
+        if [[ -d $d/.git ]]; then
+            repos+=("$d")
+        elif [[ -e $d/.git || ( -f $d/HEAD && -d $d/objects ) ]]; then
+            continue
+        else
+            find_repos "$d"
+        fi
+    done
+}
+
+list() {
+    local tsv=0 r d row roots
+    list_all=0
+    while [[ ${1:-} == --* ]]; do
+        case $1 in
+            (--all) list_all=1 ;;
+            (--tsv) tsv=1 ;;
+            (*) say "unknown option '$1'"; usage ls ;;
+        esac
+        shift
+    done
+    (( $# == 0 )) || usage ls
+
+    local -a repos
+    if (( ! list_all )) && git rev-parse --git-common-dir >/dev/null 2>&1; then
+        find_repo
+        repos=("$main")
+    else
+        list_all=1
+        roots=${WT_ROOTS:-}
+        [[ -n $roots ]] || roots=$(git config --get wt.roots 2>/dev/null) || true
+        [[ -n $roots ]] || die 'no folders to search; name the ones that hold your repos with git config --global wt.roots ~/repos (colon-separated)'
+        for r in ${(s.:.)roots}; do
+            find_repos "${r/#\~/$HOME}"
+        done
+    fi
+
+    local -a rows
+    for r in $repos; do
+        rows+=("${(@f)$(list_rows "$r")}")
+    done
+    rows=(${rows:#})
+
+    if (( tsv )); then
+        (( ${#rows} )) && print -rl -- $rows
+        return 0
+    fi
+    if (( ! ${#rows} )); then
+        say "no worktrees besides main checkouts"
+        return 0
+    fi
+
+    local current_repo="" repo_name wt_path wt_branch kind changes unpushed name
+    local -a notes fields
+    {
+        for row in $rows; do
+            fields=("${(@ps:\t:)row}")
+            repo_name=${fields[1]} wt_path=${fields[2]} wt_branch=${fields[3]} kind=${fields[4]}
+            changes=${fields[5]} unpushed=${fields[6]} name=${fields[7]}
+            if [[ $repo_name != $current_repo ]]; then
+                [[ -n $current_repo ]] && print -r -- " "
+                print -r -- "$repo_name"
+                current_repo=$repo_name
+            fi
+            notes=()
+            case $kind in
+                (main) notes+=("main checkout") ;;
+                (conductor) notes+=("conductor: $name") ;;
+            esac
+            [[ $changes == clean ]] || notes+=("$changes")
+            [[ -n $unpushed && $unpushed != 0 ]] && notes+=("$unpushed unpushed")
+            print -r -- "  ${wt_path/#$HOME/~}"$'\t'"$wt_branch"$'\t'"${(j:, :)notes}"
+        done
+    } | column -t -s $'\t'
+}
+
+command_name() {
+    case $1 in
+        (create|park) print -r -- $1 ;;
+        (ls|list) print ls ;;
+        (rm|remove) print rm ;;
+    esac
+}
+
+case ${1:-} in
+    ("") usage ;;
+    (-h|--help) help_text; exit 0 ;;
+    (help)
+        [[ -z ${2:-} || -n $(command_name $2) ]] || { say "no command '$2'"; usage; }
+        help_text ${2:+$(command_name $2)}
+        exit 0
+        ;;
+esac
+cmd=$(command_name $1)
+[[ -n $cmd ]] || { say "unknown command '$1'"; usage; }
+shift
+if (( ${argv[(I)-h]} || ${argv[(I)--help]} )); then help_text $cmd; exit 0; fi
+case $cmd in
+    (create) create "$@" ;;
+    (ls) list "$@" ;;
+    (park) park "$@" ;;
+    (rm) remove "$@" ;;
+esac
