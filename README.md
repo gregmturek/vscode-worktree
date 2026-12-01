@@ -64,7 +64,7 @@ cd ~/repos/vscode-worktree
 
 Afterwards, run **Developer: Reload Window** in each open VS Code window, and restart any Claude Code session that was already running, since a session reads its hooks when it starts.
 
-Running `./install` again changes only what isn't set up yet, so it's also how you update: `git pull`, then `./install`.
+Running `./install` again changes only what isn't set up yet, so it's also how you update, as [Updating](#updating) describes.
 
 ```
 ./install [--yes] [--claude-dir <dir>]... [-- <code options>...]
@@ -91,6 +91,10 @@ Running `./install` again changes only what isn't set up yet, so it's also how y
 | The `~/.local/bin/wt` (or `~/bin/wt`) link, or the PATH line in `~/.zshrc` | Delete the link, or the comment `# wt, from the vscode-worktree clone` in `~/.zshrc` and the `export PATH` line after it. |
 
 `--uninstall` leaves alone the backups, jq and Node if `./install` installed them, and your own `window.title` or `git.detectWorktrees` if you changed it when the extension asked; edit those in Settings.
+
+### Updating
+
+Run `git pull` in the clone, then `./install`, which reinstalls the extension when its files have changed and leaves the rest as it is. [CHANGELOG.md](CHANGELOG.md) says what each version changed and what to run after updating to it, such as **Developer: Reload Window**. Each version is also a tag on `main`, such as `v1.0.0`, so `git checkout v1.0.0` followed by `./install` goes back to it, and `git switch main` followed by `./install` returns to the newest. To hear about new versions, choose **Watch**, then **Custom**, then **Releases** at the top of the repo's GitHub page.
 
 ## Worktrees on the command line
 
@@ -177,11 +181,14 @@ Some limits:
 
 ## Changing Worktree
 
-After editing the extension or `bin/wt`, run `./install` again (it reinstalls when the files differ from the installed copy), then **Developer: Reload Window**. To try `wt` changes without reinstalling, set `vscodeWorktree.wtPath` to this clone's `bin/wt`. Bump `version` in `package.json` for each change you hand to someone else.
+After editing the extension or `bin/wt`, run `./install` again (it reinstalls when the files differ from the installed copy), then **Developer: Reload Window**. To try `wt` changes without reinstalling, set `vscodeWorktree.wtPath` to this clone's `bin/wt`.
+
+To release a version, bump `version` in `package.json` (major.minor.patch), add a section for it at the top of `CHANGELOG.md` that says what changed and what to run after updating, and merge both to `main`. Then tag that commit `v` plus the version, push the tag, and publish a GitHub release for it with that section as its notes.
 
 ## Files
 
 - `install`: sets everything up, and undoes it with `--uninstall`.
+- `CHANGELOG.md`: what each version changed, and what to run after updating to it.
 - `bin/wt`: creates, parks, lists, and removes worktrees.
 - `bin/agent-status`: records each Claude Code session's state from its hooks, and lists every session's.
 - `extension.js`, `package.json`, and `.vscodeignore`: the VS Code extension, which runs a copy of `bin/wt` packaged inside it.
