@@ -60,7 +60,7 @@ cd ~/repos/vscode-worktree
 - An OpenCode plugin that does the same for OpenCode sessions, when an OpenCode config exists, followed by `opencode reload`.
 - The folders **Worktree: List** searches for repos, as the `wt.roots` git setting. The recommended answer is its current value, else `~/repos` when that folder exists.
 - The branch prefix **Worktree: Create** suggests for a new branch, as the `wt.branchPrefix` git setting. The recommended answer is its current value, else your GitHub login plus `/` when `gh` is signed in.
-- `wt` on the command line: a link in `~/.local/bin` or `~/bin` when either is on your PATH, otherwise a line in `~/.zshrc` that puts this clone's `bin/` on PATH.
+- `wt` on the command line: a link in `~/.local/bin` or `~/bin` when either is on your PATH and no other `wt` comes before it, otherwise a line at the end of `~/.zshrc` that puts this clone's `bin/` first on PATH.
 
 Afterwards, run **Developer: Reload Window** in each open VS Code window, and restart any Claude Code session that was already running, since a session reads its hooks when it starts.
 

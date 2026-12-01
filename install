@@ -517,6 +517,17 @@ if [[ -n $link_dir && -L $link_dir/wt && ${${:-$link_dir/wt}:A} == ${wt_target:A
 if [[ -f $zshrc ]] && (( ${${(f)"$(<$zshrc)"}[(Ie)$path_line]} )); then our_line=1; fi
 found_wt=$(whence -p wt 2>/dev/null) || found_wt=''
 if [[ -n $found_wt && ${found_wt:A} == ${wt_target:A} ]]; then on_path=1; fi
+# Another wt that comes before link_dir on PATH would hide a link there, so the line in .zshrc is offered instead.
+shadow=''
+if [[ -n $link_dir && -n $found_wt ]] && (( ! on_path )); then
+    integer found_at=${path[(ie)${found_wt:h}]} link_at=${path[(ie)$link_dir]}
+    (( found_at >= link_at )) || shadow=$found_wt
+fi
+if [[ -n $shadow ]]; then
+    path_question="$(tildify $shadow) comes before $(tildify $link_dir) on your PATH, so a link there wouldn't run. Add a line to the end of $(tildify $zshrc) that puts $(tildify $here/bin) first on PATH instead?"
+else
+    path_question="Put $(tildify $here/bin) on PATH in $(tildify $zshrc), so a terminal can run wt?"
+fi
 
 remove_path_line() {
     local line
@@ -546,9 +557,9 @@ if (( uninstall )); then
         plan+=("$(file_change $zshrc "Remove the PATH line for wt")")
         actions+=(remove_path_line)
     fi
-elif (( our_link || our_line || on_path )); then
+elif (( on_path || our_line )) || { (( our_link )) && [[ -z $shadow ]]; }; then
     settled+=("wt on the command line")
-elif [[ -n $link_dir ]]; then
+elif [[ -n $link_dir && -z $shadow ]]; then
     if [[ -e $link_dir/wt && ! -L $link_dir/wt ]]; then
         settled+=("Not linked: $(tildify $link_dir/wt) already exists and isn't a link; run $(tildify $wt_target) by its path")
     elif ask_yes "Link wt into $(tildify $link_dir), which is on your PATH, so a terminal can run it?" yes; then
@@ -561,7 +572,7 @@ elif [[ -n $link_dir ]]; then
     fi
 elif [[ $here == *[\"\$\`\\]* ]]; then
     settled+=("Not added to PATH: the clone's path holds a quote, \$, backquote, or backslash; run $(tildify $wt_target) by its path")
-elif ask_yes "Put $(tildify $here/bin) on PATH in $(tildify $zshrc), so a terminal can run wt?" yes; then
+elif ask_yes "$path_question" yes; then
     plan+=("$(file_change $zshrc "Add $path_line")")
     actions+=(add_path_line)
 fi
