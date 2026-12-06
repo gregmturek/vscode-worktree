@@ -6,8 +6,10 @@
 # holds agent, session, cwd, state, since (when the state began, in milliseconds since the epoch), and pid (the
 # process the session lives in, 0 when unknown). state is running while the agent works, waiting while it waits
 # for a permission answer or a reply to its question, and done when its turn has ended. A Claude Code session's file
-# also holds transcript; an OpenCode session's holds seen, which is true once OpenCode records a view of it after it
-# finished. opencode-agent-status/ writes OpenCode's files.
+# also holds transcript, and when its turn has ended, background: how many of the background commands and subagents
+# it started were still running then, from the background_tasks list Claude Code gives the Stop hook. An OpenCode
+# session's file holds seen, which is true once OpenCode records a view of it after it finished.
+# opencode-agent-status/ writes OpenCode's files.
 #
 # The hook writes nothing to stdout, since Claude Code passes a UserPromptSubmit hook's stdout to the model, and it
 # always exits 0, so it never blocks a session.
@@ -19,9 +21,14 @@ zmodload zsh/datetime
 dir=${AGENT_STATUS_DIR:-$HOME/.local/state/agent-status}
 
 claude_hook() {
-    local input event='' session='' notification='' tool='' cwd='' transcript='' state file tmp pid
+    local input event='' session='' notification='' tool='' cwd='' transcript='' background='' state file tmp pid
     input=$(cat) || return
-    eval "$(jq -r '@sh "event=\(.hook_event_name // "") session=\(.session_id // "") notification=\(.notification_type // "") tool=\(.tool_name // "") cwd=\(.cwd // "") transcript=\(.transcript_path // "")"' <<<"$input" 2>/dev/null)" || return
+    # background is empty when the input has no background_tasks list. An item with no status counts as running.
+    eval "$(jq -r '
+        def unfinished: [.[] | select(type == "object")
+            | select((.status // "running") | tostring | ascii_downcase
+                | IN("completed", "failed", "killed", "stopped", "cancelled", "canceled", "error", "done") | not)] | length;
+        @sh "event=\(.hook_event_name // "") session=\(.session_id // "") notification=\(.notification_type // "") tool=\(.tool_name // "") cwd=\(.cwd // "") transcript=\(.transcript_path // "") background=\(.background_tasks | if type == "array" then unfinished else "" end)"' <<<"$input" 2>/dev/null)" || return
     [[ $session == [A-Za-z0-9_-]## ]] || return
     file=$dir/claude-$session.json
 
@@ -48,9 +55,11 @@ claude_hook() {
 
     mkdir -p -- $dir 2>/dev/null || return
     tmp=$dir/.tmp.$$.$RANDOM
-    if jq -n -c --arg session "$session" --arg cwd "$cwd" --arg state "$state" --argjson since "$since" \
-        --argjson pid "$pid" --arg transcript "$transcript" \
-        '{agent: "claude", session: $session, cwd: $cwd, state: $state, since: $since, pid: $pid, transcript: $transcript}' \
+    if jq -n -c --arg session "$session" --arg cwd "$cwd" --arg state "$state" --arg background "$background" \
+        --argjson since "$since" --argjson pid "$pid" --arg transcript "$transcript" \
+        '{agent: "claude", session: $session, cwd: $cwd, state: $state}
+            + if $background == "" then {} else {background: ($background | tonumber)} end
+            + {since: $since, pid: $pid, transcript: $transcript}' \
         >| $tmp 2>/dev/null; then
         mv -f -- $tmp $file 2>/dev/null
     fi
@@ -65,14 +74,17 @@ list() {
     fi
     integer now=$(( EPOCHREALTIME * 1000 ))
     jq -r --argjson now "$now" 'select(type == "object" and (.since | type) == "number")
-        | [.state, ((($now - .since) / 60000 | floor | tostring) + "m ago"), .agent, .cwd] | @tsv' $files 2>/dev/null |
+        | (if (.background | type) == "number" and .background > 0
+            then " (\(.background) in background)" else "" end) as $background
+        | [.state + $background, ((($now - .since) / 60000 | floor | tostring) + "m ago"), .agent, .cwd] | @tsv' $files 2>/dev/null |
         sed "s|	$HOME|	~|" | sort | column -t -s $'\t'
 }
 
 help_text() {
     cat <<'EOF'
 usage: agent-status claude-hook   record the session state a Claude Code hook sends on stdin
-       agent-status ls            list each session's state, how long ago it began, agent, and folder
+       agent-status ls            list each session's state, how long ago it began, agent, and folder,
+                                  with how many background commands and subagents a finished turn left running
 
 Keeps one small JSON file per Claude Code or OpenCode session in $AGENT_STATUS_DIR (default
 ~/.local/state/agent-status), saying what the session is doing. The Worktree extension counts
