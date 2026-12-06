@@ -8,7 +8,9 @@
 // Each runs the copy of wt packaged in this extension, or the one the vscodeWorktree.wtPath setting names.
 // In every window, ${worktreeAgents} in the window.title setting counts the Claude Code and OpenCode sessions working in
 // this window's folders, from the files the agent-status script and its OpenCode plugin keep: 🔔 for sessions that
-// finished or are waiting on an answer since this window last had focus, ⏳ for sessions still running.
+// finished or are waiting on an answer since this window last had focus, ⏳ for sessions still running, and 💤 for
+// Claude Code sessions whose turn ended while background commands or subagents they started still run. A session
+// can count under 🔔 and 💤 at once.
 // package.json sets window.title and git.detectWorktrees as defaults, which a profile's own values override. The first
 // time the extension starts in a profile, and on Worktree: Check Settings, it offers to fix an own value that hides
 // the counts or the worktrees.
@@ -492,8 +494,8 @@ function readStatuses(dir) {
     return statuses;
 }
 
-// Claude Code runs no hook when the user interrupts a turn, but its transcript then ends with this marker.
-function wasInterrupted(transcript, since) {
+// The entries in the last 64 KB of a Claude Code transcript, oldest first.
+function transcriptTail(transcript) {
     let fd;
     try {
         fd = fs.openSync(transcript, 'r');
@@ -501,23 +503,49 @@ function wasInterrupted(transcript, since) {
         const length = Math.min(size, 64 * 1024);
         const buffer = Buffer.alloc(length);
         fs.readSync(fd, buffer, 0, length, size - length);
-        const lines = buffer.toString('utf8').split('\n');
-        for (let i = lines.length - 1; i >= 0; i--) {
-            let entry;
-            try { entry = JSON.parse(lines[i]); } catch { continue; }
-            if ((entry.type !== 'user' && entry.type !== 'assistant') || entry.isSidechain) continue;
-            if (!(Date.parse(entry.timestamp) >= since)) return false;
-            return entry.type === 'user' && JSON.stringify(entry.message?.content ?? '').includes('[Request interrupted by user');
+        const entries = [];
+        for (const line of buffer.toString('utf8').split('\n')) {
+            try {
+                const entry = JSON.parse(line);
+                if (entry && typeof entry === 'object') entries.push(entry);
+            } catch {}
         }
+        return entries;
     } catch {
+        return [];
     } finally {
         if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+// Claude Code runs no hook when the user interrupts a turn, but its transcript then ends with this marker.
+function wasInterrupted(transcript, since) {
+    const entries = transcriptTail(transcript);
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if ((entry.type !== 'user' && entry.type !== 'assistant') || entry.isSidechain) continue;
+        if (!(Date.parse(entry.timestamp) >= since)) return false;
+        return entry.type === 'user' && JSON.stringify(entry.message?.content ?? '').includes('[Request interrupted by user');
     }
     return false;
 }
 
-function agentsText(running, ready) {
-    return [ready ? `🔔${ready}` : '', running ? `⏳${running}` : ''].filter(Boolean).join(' ');
+// A background task that ends starts a turn, which rewrites the session's file. One the user stops while the session
+// is idle starts none and runs no hook, but the transcript then queues its notification for the next prompt. Returns
+// how many tasks have a notification queued since the turn ended.
+function tasksEndedSince(transcript, since) {
+    const tasks = new Set();
+    for (const entry of transcriptTail(transcript)) {
+        if (entry.type !== 'queue-operation' || entry.operation !== 'enqueue' || typeof entry.content !== 'string') continue;
+        if (!(Date.parse(entry.timestamp) >= since)) continue;
+        const task = /<task-notification>[\s\S]*?<task-id>([^<]*)<\/task-id>/.exec(entry.content);
+        if (task) tasks.add(task[1]);
+    }
+    return tasks.size;
+}
+
+function agentsText(ready, running, sleeping) {
+    return [ready ? `🔔${ready}` : '', running ? `⏳${running}` : '', sleeping ? `💤${sleeping}` : ''].filter(Boolean).join(' ');
 }
 
 function startAgentStatus(context) {
@@ -544,6 +572,7 @@ function startAgentStatus(context) {
         const now = Date.now();
         let running = 0;
         let ready = 0;
+        let sleeping = 0;
         let newlySeen = false;
         for (const s of readStatuses(dir)) {
             if (!isAlive(s.pid) || now - s.since > STALE_MS) {
@@ -557,9 +586,12 @@ function startAgentStatus(context) {
                 if (focused) newlySeen = true;
                 else ready++;
             }
+            if (s.state === 'done' && s.background > 0 && !(s.transcript && tasksEndedSince(s.transcript, s.since) >= s.background)) {
+                sleeping++;
+            }
         }
         if (newlySeen) markSeen();
-        const text = agentsText(running, ready);
+        const text = agentsText(ready, running, sleeping);
         if (text !== shown) {
             shown = text;
             vscode.commands.executeCommand('setContext', AGENTS_KEY, text);

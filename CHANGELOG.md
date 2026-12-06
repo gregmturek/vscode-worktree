@@ -2,6 +2,13 @@
 
 Each release adds a section here and tags `main` with its version, which matches `version` in `package.json`. Each section says what to run after updating to it.
 
+## 1.0.2 (2026-12-06)
+
+- A window's title counts, under 💤, the Claude Code sessions whose turn ended while background commands or subagents they started still run, as in `🔔1 ⏳1 💤1`. Such a session takes a prompt right away, and starts a turn by itself when the work finishes. Before, a session like that counted under 🔔 until you looked at its window, and then not at all.
+- `agent-status ls` shows how many background commands and subagents a finished turn left running.
+
+After installing, run **Developer: Reload Window** in each open VS Code window. Claude Code sessions already running need no restart: their hooks run the clone's `bin/agent-status`, so each records its background work from its next turn on.
+
 ## 1.0.1 (2026-12-06)
 
 - After **Worktree: Park**, and after **Worktree: Create** puts a branch in a parked worktree, Source Control, the status bar, and the branch in the window title update right away. Before, VS Code could keep showing the old branch until **Git: Refresh**.

@@ -11,7 +11,7 @@ VS Code can already create, open, and delete worktrees. Worktree takes care of t
 - **Starting each branch from the latest code.** **Worktree: Create** fetches first, starts a new branch from `origin`'s default branch, such as `main`, or from another branch you pick, copies in the ignored files the repo's `.worktreeinclude` lists, such as `.env`, and opens the new worktree in its own window.
 - **Cleaning up.** **Worktree: Delete** removes a worktree and its branch, keeping the branch only when it has commits that aren't on `origin`. **Worktree: Park** handles the branch the same way but keeps the folder and its window, ready for your next branch.
 - **Finding your work.** **Worktree: List** shows the worktrees of every repo in the folders you keep them in, marks the ones with uncommitted or unpushed work, and opens the one you pick.
-- **Knowing which window needs you.** Each window's title counts its agent sessions, 🔔 for those that finished or are waiting on an answer and ⏳ for those still running, so the **Window** menu in the menu bar and **Window: Switch Window** (Ctrl+W) show where to go next.
+- **Knowing which window needs you.** Each window's title counts its agent sessions, 🔔 for those that finished or are waiting on an answer, ⏳ for those still running, and 💤 for those whose turn ended while work they started in the background still runs, so the **Window** menu in the menu bar and **Window: Switch Window** (Ctrl+W) show where to go next.
 
 These commands run `wt`, which you or an agent can also run in a terminal. Worktrees go in `<main checkout>.worktrees/`, beside the main checkout (the folder you cloned the repo into). VS Code's **Git: Create Worktree** suggests the same folder, so worktrees made either way sit together: `~/repos/app` gets `~/repos/app.worktrees/app`.
 
@@ -152,18 +152,22 @@ A window's title counts the Claude Code and OpenCode sessions working in its fol
 
 - 🔔 counts sessions that finished their turn, or are waiting for a permission answer or a reply to a question, since that window last had focus.
 - ⏳ counts sessions still running.
+- 💤 counts Claude Code sessions whose turn ended while background commands or subagents they started still run. Such a session takes a prompt right away, and when the work finishes, Claude Code starts a turn by itself, which counts under ⏳.
 
-A window with neither shows no counts. Three pieces make it work:
+A session can count under 🔔 and 💤 at once: `🔔1 💤1` until you look at its window, then `💤1` until its background work ends. A window with none of them shows no counts. Three pieces make it work:
 
-- `bin/agent-status` keeps one small JSON file per session in `~/.local/state/agent-status` (or `$AGENT_STATUS_DIR`). Claude Code runs `agent-status claude-hook` from the hooks `./install` adds. A prompt marks the session running. A permission prompt or a question marks it waiting, and the next tool to finish marks it running again. The end of a turn marks it done, and the end of the session removes the file. `bin/agent-status ls` prints every session's state, how long ago it began, agent, and folder.
+- `bin/agent-status` keeps one small JSON file per session in `~/.local/state/agent-status` (or `$AGENT_STATUS_DIR`). Claude Code runs `agent-status claude-hook` from the hooks `./install` adds. A prompt marks the session running. A permission prompt or a question marks it waiting, and the next tool to finish marks it running again. The end of a turn marks it done, along with how many background commands and subagents are still running, from the list Claude Code gives the hook. The end of the session removes the file. `bin/agent-status ls` prints every session's state (with that count beside `done`), how long ago it began, agent, and folder.
 - `opencode-agent-status/` is an OpenCode plugin that writes the same files from OpenCode's events. OpenCode also records when you view a session, and a finished session you've already viewed there doesn't count.
-- The extension, which starts in every window, watches that folder, counts the sessions whose folder is the window's folder or inside it, and puts the counts in `${worktreeAgents}`, a variable `window.title` can include. It deletes a file whose process has exited or that is more than a week old. Claude Code runs no hook when you interrupt a turn, so the extension also stops counting a turn as running once its transcript shows the interrupt.
+- The extension, which starts in every window, watches that folder, counts the sessions whose folder is the window's folder or inside it, and puts the counts in `${worktreeAgents}`, a variable `window.title` can include. It deletes a file whose process has exited or that is more than a week old. Claude Code runs no hook when you interrupt a turn, so the extension also stops counting a turn as running once its transcript shows the interrupt. Nor does it run a hook or start a turn when you stop a background command while the session is idle (in VS Code, from the agent map that Claude Code's new look opens from the task count under the prompt box), so the extension also stops counting the session under 💤 once its transcript holds the stopped command's notification, waiting for your next prompt.
 
 Some limits:
 
 - `${worktreeAgents}` relies on VS Code's `registerWindowTitleVariable` command, which isn't part of the documented extension API. If an update removes it, titles lose the counts, and the **Worktree** output panel says why.
 - "Seen" is per window, not per session. Switching to a window marks all of its finished sessions seen, even one in a tab you didn't look at. Claude Code's tab icon still marks each unread session.
 - A Claude Code tab closed in VS Code can leave its process running without ending the session, so its file stays until the process exits. Once its window has had focus, a finished one no longer counts.
+- Claude Code runs a background subagent's hooks under its session's ID. If the subagent asks for permission while the session is idle, the session counts under 🔔, and once you answer, under ⏳ instead of 💤, until the subagent finishes and Claude Code's turn for it ends.
+- If a Claude Code update stops writing the transcript entry for a stopped background command, a session whose command you stopped while it was idle counts under 💤 until your next prompt, the end of the session, or a week.
+- Only Claude Code sessions count under 💤. The OpenCode plugin doesn't record background work.
 - The **Window** menu and **Window: Switch Window** list only the windows of one VS Code instance, so instances started with their own data folder keep separate lists.
 
 ## Setups `./install` can't find
