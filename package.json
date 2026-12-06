@@ -2,7 +2,7 @@
     "name": "vscode-worktree",
     "displayName": "Worktree",
     "description": "Worktree: Create, Park, Delete, and List in the command palette, backed by the wt command, and ${worktreeAgents}, Claude Code and OpenCode session counts for the window title.",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "publisher": "gregmturek",
     "private": true,
     "license": "MIT",
