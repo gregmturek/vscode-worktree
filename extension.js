@@ -530,9 +530,9 @@ function wasInterrupted(transcript, since) {
     return false;
 }
 
-// A background task that ends starts a turn, which rewrites the session's file. One stopped from Claude Code's task
-// list while the session is idle starts none and runs no hook, but the transcript then queues its notification for
-// the next prompt. Returns how many tasks have a notification queued since the turn ended.
+// A background task that ends starts a turn, which rewrites the session's file. One the user stops while the session
+// is idle starts none and runs no hook, but the transcript then queues its notification for the next prompt. Returns
+// how many tasks have a notification queued since the turn ended.
 function tasksEndedSince(transcript, since) {
     const tasks = new Set();
     for (const entry of transcriptTail(transcript)) {
