@@ -199,6 +199,22 @@ async function runWt(args, cwd, title) {
     return result;
 }
 
+// VS Code's Git extension can miss HEAD moving in a worktree, whose HEAD lives in the main checkout's
+// .git/worktrees/<name>/, and then keeps showing the old branch until something makes it re-read.
+async function refreshGit(uri) {
+    try {
+        const extension = vscode.extensions.getExtension('vscode.git');
+        if (!extension) throw new Error("VS Code's Git extension isn't installed");
+        const gitExtension = extension.isActive ? extension.exports : await extension.activate();
+        if (!gitExtension.enabled) throw new Error('the git.enabled setting is off');
+        const repository = gitExtension.getAPI(1).getRepository(uri);
+        if (!repository) throw new Error('Source Control has no repository open there');
+        await repository.status();
+    } catch (e) {
+        output.appendLine(`Can't refresh Source Control for ${tildify(uri.fsPath)}: ${e && e.message ? e.message : e}`);
+    }
+}
+
 async function newBranchProblem(repo, value) {
     const v = value.trim();
     if (!v || v === repo.prefix) return repo.prefix ? `Type the rest of the name after ${repo.prefix}` : 'Type a branch name.';
@@ -256,6 +272,7 @@ async function createWorktree() {
         if (!where) return;
         if (where.here) {
             const result = await runWt(['create', '--here', ...fromArgs, branch], current.path, `Switching to ${branch}…`);
+            refreshGit(opened.folder.uri);
             if (result.ok) vscode.window.showInformationMessage(`Worktree: ${path.basename(current.path)} is now on ${branch}.`);
             return;
         }
@@ -382,6 +399,7 @@ async function parkWorktree() {
     if (choice !== 'Park') return;
 
     const result = await runWt(['park', wt.path], repo.main, `Parking ${tildify(wt.path)}…`);
+    refreshGit(folder.uri);
     if (!result.ok) return;
     const summary = result.stderr.split('\n').filter((l) => l.startsWith('wt: ')).map((l) => tildify(l.slice(4))).join('; ');
     vscode.window.showInformationMessage(`Worktree: ${summary}`);
