@@ -10,7 +10,8 @@
 // this window's folders, from the files the agent-status script and its OpenCode plugin keep: 🔔 for sessions that
 // finished or are waiting on an answer since this window last had focus, ⏳ for sessions still running, and 💤 for
 // Claude Code sessions whose turn ended while background commands or subagents they started still run. A session
-// can count under 🔔 and 💤 at once.
+// can count under 🔔 and 💤 at once. 💬 counts the rest of the sessions open in this window: its Claude Code tabs, and
+// its OpenCode terminals while opencode runs in them, less the sessions the other symbols count.
 // package.json sets window.title and git.detectWorktrees as defaults, which a profile's own values override. The first
 // time the extension starts in a profile, and on Worktree: Check Settings, it offers to fix an own value that hides
 // the counts or the worktrees.
@@ -544,8 +545,55 @@ function tasksEndedSince(transcript, since) {
     return tasks.size;
 }
 
-function agentsText(ready, running, sleeping) {
-    return [ready ? `🔔${ready}` : '', running ? `⏳${running}` : '', sleeping ? `💤${sleeping}` : ''].filter(Boolean).join(' ');
+function agentsText(ready, running, sleeping, open) {
+    return [ready ? `🔔${ready}` : '', running ? `⏳${running}` : '', sleeping ? `💤${sleeping}` : '', open ? `💬${open}` : '']
+        .filter(Boolean).join(' ');
+}
+
+// Each Claude Code conversation is a webview tab. VS Code may report the extension's view type with a prefix.
+function claudeTabs() {
+    let count = 0;
+    for (const group of vscode.window.tabGroups.all) {
+        for (const tab of group.tabs) {
+            if (tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('claudeVSCodePanel')) count++;
+        }
+    }
+    return count;
+}
+
+// OpenCode's extension opens a terminal named opencode and types `opencode` into its shell, so the terminal stays
+// open after OpenCode quits.
+function isOpencodeTerminal(terminal) {
+    return terminal.name === 'opencode';
+}
+
+// How many of the terminals have an opencode process under their shell, or undefined when ps fails.
+async function terminalsRunningOpencode(terminals) {
+    const shells = (await Promise.all(terminals.map((t) => Promise.resolve(t.processId).catch(() => undefined)))).filter(Boolean);
+    if (!shells.length) return 0;
+    const ps = await run('/bin/ps', ['-A', '-o', 'pid=,ppid=,comm=']);
+    if (!ps.ok) return undefined;
+    const children = new Map();
+    const names = new Map();
+    for (const line of ps.stdout.split('\n')) {
+        const fields = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+        if (!fields) continue;
+        const pid = Number(fields[1]);
+        const parent = Number(fields[2]);
+        names.set(pid, path.basename(fields[3].trim()));
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(pid);
+    }
+    const runsOpencode = (shell) => {
+        const pending = [...(children.get(shell) || [])];
+        while (pending.length) {
+            const pid = pending.pop();
+            if (names.get(pid) === 'opencode') return true;
+            pending.push(...(children.get(pid) || []));
+        }
+        return false;
+    };
+    return shells.filter(runsOpencode).length;
 }
 
 function startAgentStatus(context) {
@@ -554,6 +602,8 @@ function startAgentStatus(context) {
     let seenAt = context.workspaceState.get(SEEN_KEY, 0);
     let shown;
     let timer;
+    let opencodeRunning = 0;
+    let checkingOpencode = false;
 
     const markSeen = () => {
         seenAt = Date.now();
@@ -573,6 +623,7 @@ function startAgentStatus(context) {
         let running = 0;
         let ready = 0;
         let sleeping = 0;
+        let counted = 0;
         let newlySeen = false;
         for (const s of readStatuses(dir)) {
             if (!isAlive(s.pid) || now - s.since > STALE_MS) {
@@ -580,18 +631,31 @@ function startAgentStatus(context) {
                 continue;
             }
             if (!inWindow(s.cwd, roots)) continue;
+            let shows = false;
             if (s.state === 'running') {
-                if (!(s.agent === 'claude' && s.transcript && wasInterrupted(s.transcript, s.since))) running++;
+                if (!(s.agent === 'claude' && s.transcript && wasInterrupted(s.transcript, s.since))) {
+                    running++;
+                    shows = true;
+                }
             } else if ((s.state === 'waiting' || s.state === 'done') && s.seen !== true && s.since > seenAt) {
-                if (focused) newlySeen = true;
-                else ready++;
+                if (focused) {
+                    newlySeen = true;
+                } else {
+                    ready++;
+                    shows = true;
+                }
             }
             if (s.state === 'done' && s.background > 0 && !(s.transcript && tasksEndedSince(s.transcript, s.since) >= s.background)) {
                 sleeping++;
+                shows = true;
             }
+            if (shows) counted++;
         }
         if (newlySeen) markSeen();
-        const text = agentsText(ready, running, sleeping);
+        // Status files can't tell which window a session's tab is in, so the sessions the other symbols count are
+        // taken off this window's open tabs and terminals.
+        const open = Math.max(0, claudeTabs() + opencodeRunning - counted);
+        const text = agentsText(ready, running, sleeping, open);
         if (text !== shown) {
             shown = text;
             vscode.commands.executeCommand('setContext', AGENTS_KEY, text);
@@ -599,6 +663,24 @@ function startAgentStatus(context) {
     };
     const schedule = () => {
         if (!timer) timer = setTimeout(refresh, 150);
+    };
+    const checkOpencode = async () => {
+        if (checkingOpencode) return;
+        checkingOpencode = true;
+        try {
+            const terminals = vscode.window.terminals.filter(isOpencodeTerminal);
+            const count = terminals.length ? await terminalsRunningOpencode(terminals) : 0;
+            if (count !== undefined && count !== opencodeRunning) {
+                opencodeRunning = count;
+                schedule();
+            }
+        } finally {
+            checkingOpencode = false;
+        }
+    };
+    const onTerminals = () => {
+        checkOpencode();
+        schedule();
     };
 
     vscode.commands.executeCommand('registerWindowTitleVariable', 'worktreeAgents', AGENTS_KEY).then(undefined, (e) => {
@@ -613,16 +695,19 @@ function startAgentStatus(context) {
     } catch (e) {
         output.appendLine(`Can't watch ${dir}, so agent status updates only every 10 seconds: ${e.message}`);
     }
-    const interval = setInterval(schedule, 10 * 1000);
+    const interval = setInterval(onTerminals, 10 * 1000);
     context.subscriptions.push(
         vscode.window.onDidChangeWindowState((state) => {
             if (state.focused) markSeen();
             schedule();
         }),
         vscode.workspace.onDidChangeWorkspaceFolders(schedule),
+        vscode.window.tabGroups.onDidChangeTabs(schedule),
+        vscode.window.onDidOpenTerminal(onTerminals),
+        vscode.window.onDidCloseTerminal(onTerminals),
         { dispose: () => { if (watcher) watcher.close(); clearInterval(interval); clearTimeout(timer); } },
     );
-    schedule();
+    onTerminals();
 }
 
 const TITLE = '${worktreeAgents}${separator}${rootPath}${separator}${activeRepositoryBranchName}';
